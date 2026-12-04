@@ -16,7 +16,7 @@ import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "n
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { Agent } from "../src/agent.ts";
-import { DEFAULT_CONTEXT_CAP_CHARS, runBare } from "../src/bare.ts";
+import { DEFAULT_CONTEXT_CAP_CHARS, runBare, runGrep } from "../src/bare.ts";
 import type { ModelClient, Usage } from "../src/models.ts";
 import { OpenAICompatModel, resolveApiKey } from "../src/models.ts";
 import { Sandbox } from "../src/sandbox.ts";
@@ -31,7 +31,15 @@ const PLUMBING_BANNER =
   "These are not real model results. A ScriptedModel replayed known-good\n" +
   "tool sequences and file replacements to verify the eval plumbing.";
 
-export type Mode = "bare" | "harness";
+export type Mode = "bare" | "grep" | "harness";
+
+/**
+ * The three arms, cheapest information first:
+ *   bare    – paste in every file that fits under the cap
+ *   grep    – show the tree plus only the files an issue-keyword search found
+ *   harness – the tool loop; nothing is given, everything must be fetched
+ */
+export const MODES: readonly Mode[] = ["bare", "grep", "harness"];
 
 /** One attempt: one case, one mode, one pass. */
 export type RunRecord = {
@@ -71,11 +79,11 @@ function modelFor(suite: Suite, caseDir: string, mode: Mode, scripted: boolean):
   const name = path.basename(caseDir);
   if (suite.referencesDir) {
     const refDir = path.join(suite.referencesDir, name);
-    return mode === "bare"
-      ? scriptedBareFromReference(refDir)
-      : scriptedHarnessFromReference(caseDir, refDir);
+    return mode === "harness"
+      ? scriptedHarnessFromReference(caseDir, refDir)
+      : scriptedBareFromReference(refDir);
   }
-  return mode === "bare" ? scriptedBareModel(name) : scriptedHarnessModel(name);
+  return mode === "harness" ? scriptedHarnessModel(name) : scriptedBareModel(name);
 }
 
 function tokensOf(usage: Usage | null | undefined): Pick<RunRecord, "promptTokens" | "completionTokens" | "totalTokens"> {
@@ -114,21 +122,27 @@ export async function runOnce(
       scripted: o.scripted,
     });
     const tools = new Tools(box, o.testTimeout);
-    if (mode === "bare") {
-      const bare = await runBare(model, box, issueText, tracer, {
-        testTimeout: o.testTimeout,
-        contextCapChars: o.contextCapChars,
-      });
+    if (mode !== "harness") {
+      const oneShot =
+        mode === "grep"
+          ? await runGrep(model, box, issueText, tracer, {
+              testTimeout: o.testTimeout,
+              contextCapChars: o.contextCapChars,
+            })
+          : await runBare(model, box, issueText, tracer, {
+              testTimeout: o.testTimeout,
+              contextCapChars: o.contextCapChars,
+            });
       const verdict = await tools.runTests();
       tracer.event("final_tests", { result: verdict });
       return {
         ...base,
         passed: verdict.startsWith("TESTS_PASSED"),
-        steps: bare.steps,
-        timeS: bare.durationS,
-        ...tokensOf(bare.usage),
-        reason: bare.reason,
-        summary: bare.summary,
+        steps: oneShot.steps,
+        timeS: oneShot.durationS,
+        ...tokensOf(oneShot.usage),
+        reason: oneShot.reason,
+        summary: oneShot.summary,
       };
     }
     const agent = new Agent(model, tools, tracer, { maxSteps: o.maxSteps });
@@ -197,6 +211,10 @@ export function aggregate(records: RunRecord[], mode: Mode, caseName?: string): 
 
 const fmtTokens = (n: number | null) => (n === null ? "n/a" : Math.round(n).toLocaleString("en-US"));
 
+/** One table cell: pass count, mean steps, mean tokens. */
+const cellText = (c: Cell): string =>
+  `${c.passes}/${c.runs} · ${c.meanSteps.toFixed(1)} steps · ${fmtTokens(c.meanTokens)} tok`;
+
 export function renderMarkdown(
   records: RunRecord[],
   info: {
@@ -223,9 +241,11 @@ export function renderMarkdown(
   } else {
     lines.push(`# Eval results: ${suite.name} suite (live model: ${info.model})`, "");
     lines.push(
-      "Each case ran in two modes: (a) **bare**, one shot, given the issue and the repo's files " +
-        `(context cap ${info.contextCapChars.toLocaleString("en-US")} chars, see src/bare.ts), returning full-file replacements; ` +
-        `(b) **harness**, the full tool-using loop (max ${info.maxSteps} steps). ` +
+      "Each case ran in three arms: (a) **bare**, paste-all — the issue plus every repo file that fits " +
+        `under the ${info.contextCapChars.toLocaleString("en-US")}-char cap, returning full-file replacements; ` +
+        "(b) **grep**, the same one-shot format but shown only the file tree plus the files an issue-keyword " +
+        "search selected (src/retrieval.ts); (c) **harness**, the full tool-using loop " +
+        `(max ${info.maxSteps} steps). ` +
         "Pass/fail is an official final test run after each attempt.",
     );
   }
@@ -239,31 +259,26 @@ export function renderMarkdown(
   );
   lines.push("");
   lines.push(
-    "| Case | Bare pass | Bare mean steps | Bare mean time | Bare mean tokens | Harness pass | Harness mean steps | Harness mean time | Harness mean tokens |",
+    "| Case | " + MODES.join(" | ") + " |",
   );
-  lines.push("|---|---|---|---|---|---|---|---|---|");
+  lines.push("|---|" + MODES.map(() => "---").join("|") + "|");
   const names = [...new Set(records.map((r) => r.caseName))].sort();
   for (const name of names) {
-    const b = aggregate(records, "bare", name);
-    const h = aggregate(records, "harness", name);
-    lines.push(
-      `| ${name} | ${b.passes}/${b.runs} | ${b.meanSteps.toFixed(1)} | ${b.meanTimeS.toFixed(1)}s | ${fmtTokens(b.meanTokens)} ` +
-        `| ${h.passes}/${h.runs} | ${h.meanSteps.toFixed(1)} | ${h.meanTimeS.toFixed(1)}s | ${fmtTokens(h.meanTokens)} |`,
-    );
+    const cells = MODES.map((m) => cellText(aggregate(records, m, name)));
+    lines.push(`| ${name} | ${cells.join(" | ")} |`);
   }
-  const b = aggregate(records, "bare");
-  const h = aggregate(records, "harness");
-  lines.push(
-    `| **All cases** | **${b.passes}/${b.runs}** | ${b.meanSteps.toFixed(1)} | ${b.meanTimeS.toFixed(1)}s | ${fmtTokens(b.meanTokens)} ` +
-      `| **${h.passes}/${h.runs}** | ${h.meanSteps.toFixed(1)} | ${h.meanTimeS.toFixed(1)}s | ${fmtTokens(h.meanTokens)} |`,
-  );
+  const all = MODES.map((m) => aggregate(records, m));
+  lines.push(`| **All cases** | ${all.map(cellText).join(" | ")} |`);
   const pct = (c: Cell) => (c.runs ? ((100 * c.passes) / c.runs).toFixed(1) : "0.0");
   lines.push("");
-  lines.push(`**Bare pass rate:** ${b.passes}/${b.runs} (${pct(b)}%)`);
-  lines.push(`**Harness pass rate:** ${h.passes}/${h.runs} (${pct(h)}%)`);
+  for (const [i, mode] of MODES.entries()) {
+    const c = all[i]!;
+    lines.push(`**${mode} pass rate:** ${c.passes}/${c.runs} (${pct(c)}%)`);
+  }
+  const totalTokens = all.reduce((sum, c) => sum + c.totalTokens, 0);
   lines.push(
-    `**Total tokens:** bare ${b.totalTokens.toLocaleString("en-US")}, harness ${h.totalTokens.toLocaleString("en-US")}, ` +
-      `combined ${(b.totalTokens + h.totalTokens).toLocaleString("en-US")}`,
+    `**Total tokens:** ${MODES.map((m, i) => `${m} ${all[i]!.totalTokens.toLocaleString("en-US")}`).join(", ")}, ` +
+      `combined ${totalTokens.toLocaleString("en-US")}`,
   );
   lines.push(`**Wall time:** ${info.elapsedS.toFixed(1)}s`);
   const failed = records.filter((r) => !r.passed);
@@ -286,7 +301,7 @@ export function renderMarkdown(
 function printHelp(): void {
   console.log(`Usage: npx tsx evals/runner.ts [--suite toy|hard] [--scripted | --live] [options]
 
-  --suite NAME          toy (default) or hard
+  --suite NAME          toy (default), hard, or large
   --scripted            Plumbing-only smoke test with ScriptedModel
                         (default if no API key is set)
   --live                Call the configured model endpoint (needs a key)
@@ -298,7 +313,8 @@ function printHelp(): void {
   --only NAME           Run only this case name (repeatable)
   --no-docker           Force the subprocess sandbox fallback
   --max-steps N         Max model rounds for the harness (suite default)
-  --bare-context-cap N  Character cap for the bare prompt (default: ${DEFAULT_CONTEXT_CAP_CHARS})
+  --bare-context-cap N  Character cap for the one-shot prompts
+                        (default: 60000, or the suite's own cap)
   --test-timeout SEC    Seconds allowed for tests (default: 60)
   -h, --help            Show this help
 `);
@@ -339,7 +355,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
 
   const suiteArg = String(values.suite ?? "toy");
   if (!isSuiteName(suiteArg)) {
-    console.error(`error: unknown suite ${JSON.stringify(suiteArg)} (use toy or hard)`);
+    console.error(`error: unknown suite ${JSON.stringify(suiteArg)} (use toy, hard or large)`);
     return 2;
   }
   const suite: Suite = { ...SUITES[suiteArg] };
@@ -389,6 +405,9 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
 
   const passesRequested = Math.max(1, Number(values.passes ?? 1));
   const tokenBudget = values["token-budget"] ? Number(values["token-budget"]) : null;
+  const contextCapChars = values["bare-context-cap"]
+    ? Number(values["bare-context-cap"])
+    : (suite.bareContextCap ?? DEFAULT_CONTEXT_CAP_CHARS);
   const options: RunOptions = {
     suite,
     scripted,
@@ -396,7 +415,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     preferDocker: !values["no-docker"],
     testTimeout: Number(values["test-timeout"] ?? 60),
     maxSteps: Number(values["max-steps"] ?? suite.maxSteps),
-    contextCapChars: Number(values["bare-context-cap"] ?? DEFAULT_CONTEXT_CAP_CHARS),
+    contextCapChars,
   };
   mkdirSync(options.outDir, { recursive: true });
   if (scripted) {
@@ -446,7 +465,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       }
     }
     for (const caseDir of cases) {
-      for (const mode of ["bare", "harness"] as Mode[]) {
+      for (const mode of MODES) {
         const r = await runOnce(caseDir, mode, pass, options);
         records.push(r);
         console.log(

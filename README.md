@@ -20,10 +20,13 @@ search, edit a file, run tests, or finish), the harness runs those tools in a
 copied sandbox, appends the results to the conversation, and repeats. The loop
 stops when the model calls `finish`, or when it hits a max-step limit.
 
-The eval runner also has a *bare* baseline: the model sees the issue and every
-source file in one prompt, returns full-file replacements, and we apply them
-and run the tests. Comparing bare vs harness is how you tell whether the loop
-is actually helping.
+The eval runner also has two *one-shot* baselines. **Bare** shows the model the
+issue and every source file that fits under a character cap, and asks for
+full-file replacements. **Grep** gives it the same one-shot format but only the
+file tree plus the files an issue-keyword search selected, so it has to work
+from what it could find rather than from everything. Comparing both against the
+tool-using harness is how you tell whether the loop is actually helping, and
+against each other, how much of the win is just prompt budget.
 
 ## Setup
 
@@ -98,10 +101,14 @@ Then run a **live** eval (this calls the API and spends credits; results are
 written to `<out>/<suite>-live.md` and `.json`):
 
 ```bash
-npx tsx evals/runner.ts --live                              # toy suite, 1 pass
-npx tsx evals/runner.ts --suite hard --live --passes 3      # hard suite, 3 passes
+npx tsx evals/runner.ts --live                                 # toy suite, 1 pass
+npx tsx evals/runner.ts --suite hard --live --passes 3         # hard suite, 3 passes
+npx tsx evals/runner.ts --suite large --live --passes 3        # past the context cap
 npx tsx evals/runner.ts --suite hard --live --passes 3 --token-budget 1000000
 ```
+
+Each case now runs in three arms, so the table has a `bare`, a `grep`, and a
+`harness` column.
 
 Passes run in "pass-major" order (every case once, then every case again...).
 With `--token-budget N` the runner stops before starting a pass whose estimated
@@ -110,19 +117,33 @@ budget gives you fewer, complete passes rather than a half-finished one.
 Other flags: `--only CASE`, `--out DIR`, `--max-steps N`,
 `--bare-context-cap CHARS`, `--test-timeout SEC`, `--no-docker`.
 
-## The two eval suites
+## The three eval suites
 
-| Suite | Folder | What it is | Harness step limit |
-|---|---|---|---|
-| `toy` (default) | `evals/cases/` | 5 tiny single-file bugs | 15 |
-| `hard` | `evals/cases-hard/` | 5 multi-file bugs, 4 vague reports, 3 real-library bugs | 25 |
+| Suite | Folder | What it is | Harness step limit | One-shot context cap |
+|---|---|---|---|---|
+| `toy` (default) | `evals/cases/` | 5 tiny single-file bugs | 15 | 60,000 chars |
+| `hard` | `evals/cases-hard/` | 5 multi-file bugs, 4 vague reports, 3 real-library bugs | 25 | 60,000 chars |
+| `large` | `evals/cases-large/` | repos too big to paste into one prompt | 25 | 12,000 chars |
 
 Every case is a small project with `issue.md` and `node:test` tests that fail
-before the fix. **Reference fixes for the hard suite live outside the cases**, in
-`evals/references/hard/<case>/`. They mirror the repo's paths and hold the
-fixed file contents. The sandbox copies only the case folder, so a model never
-sees them. `verify-references.ts` (also run by `npm test`) proves each case
-fails without the fix and passes with it.
+before the fix.
+
+Every `toy`/`hard` case fits under the 60,000-character cap, so the bare arm
+sees the whole repo including the tests. That makes bare very hard to beat —
+correctly, because on a small repo one long prompt *is* the right strategy.
+
+The `large` suite exists to test the other regime. Its fixture is about 27k
+characters and the suite sets a 12,000-character cap, which is equivalent to
+running a ~135k-character repo at the default cap: paste-all has to drop more
+than half the repo, while the grep arm can still choose, and the harness can
+read whatever it wants. `bareContextCap` lives on the suite definition in
+`evals/suites.ts` and `--bare-context-cap` still overrides it.
+
+**Reference fixes live outside the case folders**, in `evals/references/<suite>/<case>/`.
+They mirror the repo's paths and hold the fixed file contents. The sandbox
+copies only the case folder, so a model never sees them. `verify-references.ts`
+(also run by `npm test`) proves each case fails without the fix and passes with
+it, for every suite that has references.
 
 Hard suite cases:
 
@@ -138,11 +159,17 @@ Hard suite cases:
   PR links, and exactly what was changed to run them offline are in
   `evals/PROVENANCE.md`.
 
-### How the bare baseline's context is built
+The large-suite case, `lg1_stable_paging`, is a ~27k-character storefront. The
+symptom is a best-seller list that reorders between requests; the root cause is
+a comparator with no tie-break in `src/util/sort.ts`, three directories away
+from the file that builds the page. 6 of its 9 tests fail before the fix.
+
+### How the bare arm builds its context
 
 The bare model gets one prompt and one answer, so it cannot explore. To keep
 it fair it is shown the issue plus the repo's files, limited by a character cap
-(`--bare-context-cap`, default **60,000 characters**, roughly 15k tokens):
+(`--bare-context-cap`, default **60,000 characters**, roughly 15k tokens, or the
+suite's own `bareContextCap`):
 
 1. Candidate files = every text file in the case except `issue.md`,
    `node_modules`, lock files and similar.
@@ -154,8 +181,25 @@ it fair it is shown the issue plus the repo's files, limited by a character cap
 4. Skipped files are listed in the prompt by path and size so the model knows
    they exist. The run's trace records what was included and omitted.
 
-Every case currently fits under the default cap, so in practice the bare model
-sees every file. The cap only matters for bigger repos.
+Every `toy`/`hard` case fits under the default cap, so in practice the bare
+model sees every file there. The cap only bites on the `large` suite.
+
+### How the grep arm builds its context
+
+Same one-shot answer format as bare, but it is not given the repo:
+
+1. Keywords are pulled out of `issue.md`: backticked/quoted spans first, then
+   identifiers, minus a stop-word list (`src/retrieval.ts`).
+2. Each file is scored: 5 points for a keyword in its path, 1 per occurrence in
+   its contents (capped at 20 per keyword).
+3. The prompt gets the full file tree (path + size), then the highest-scoring
+   files that fit under the same cap, whole files only.
+4. Everything else is listed by path so the model knows it exists but cannot
+   read it.
+
+This is the "grep the report, read what comes back" workflow, made
+deterministic. It is not a good retriever — that is the point: it is a fair
+baseline, not a strawman.
 
 ### Trace safety
 
@@ -174,20 +218,23 @@ src/                agent loop, tools, sandbox, models, tracing, CLI
   models.ts         OpenAI-compatible client + ScriptedModel
   tracing.ts        JSONL event log
   show-trace.ts     npx tsx src/show-trace.ts <file>
-  bare.ts           one-shot full-file-replacement baseline
+  bare.ts           one-shot full-file-replacement baselines (bare + grep)
+  retrieval.ts      issue keywords → tree + matching files for the grep arm
   issue.ts          load issue.md or a GitHub issue URL
   cli.ts            npx tsx src/cli.ts
   test-runner.ts    how tests are started inside the sandbox
 evals/
   cases/            toy suite: five tiny buggy TypeScript repos (issue.md + tests)
   cases-hard/       hard suite: 12 multi-file / vague / real-library cases
+  cases-large/      large suite: repos too big for the one-shot context cap
   references/hard/  reference fixes for the hard suite (never given to a model)
+  references/large/ reference fixes for the large suite
   PROVENANCE.md     upstream repo, SHAs, license and PRs for the real cases
   suites.ts         suite definitions (folders, step limits)
   playbooks.ts      known-good scripted fixes for the toy suite (plumbing only)
   reference.ts      applies / replays reference fixes
   verify-references.ts  fails-before / passes-after check for every case
-  runner.ts         bare vs harness comparison table (--suite, --passes, ...)
+  runner.ts         bare/grep/harness comparison table (--suite, --passes, ...)
 sandbox-image/      optional Dockerfile (Node 22, no extra packages)
 tests/              Vitest unit tests for the harness itself
 ```

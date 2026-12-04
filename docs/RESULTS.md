@@ -137,3 +137,13 @@ On this hard suite, `deepseek-v4.1-flash` **fixed every bug in both modes whenev
 This run does **not** show the tool-using loop beating the one-shot baseline. If anything the bare model was slightly ahead, and it was much cheaper (about 5k tokens per hard case vs about 22k for the harness; 0.6k vs 8k on the toy suite). That is unsurprising here: every repo still fits in the 60,000-character bare prompt, so the bare model already sees the whole project, including the tests. The harness spends most of its tokens listing and reading files it was effectively given up front.
 
 A fairer test of the harness would need repos that do not fit in one prompt, so the bare model has to work from a truncated or selected subset. The context-cap machinery is in place for that; these 12 cases do not exercise it yet.
+
+## Follow-up: the `large` suite and the `grep` arm
+
+Three arms were added after this run, because the numbers above say the cases are too small to test the loop:
+
+- **`grep`** — a one-shot baseline that gets the file tree plus only the files an issue-keyword search selected, instead of the whole repo.
+- **`large`** — a suite whose case is ~27k characters with a 12,000-character cap, so paste-all must drop more than half the repo (equivalent to a ~135k-char repo at the default cap).
+- **`bareContextCap`** on the suite definition, so a fixture can stand in for a repo several times its size.
+
+No live numbers exist for these yet; the plumbing (`--scripted`) is green.

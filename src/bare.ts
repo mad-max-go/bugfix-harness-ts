@@ -26,6 +26,7 @@ import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "n
 import path from "node:path";
 import type { ChatMessage, ModelClient, Usage } from "./models.ts";
 import { ModelError } from "./models.ts";
+import { selectGrepContext, type GrepSelection } from "./retrieval.ts";
 import { Sandbox, SandboxError } from "./sandbox.ts";
 import { SKIP_DIR_NAMES, Tools, toPosix } from "./tools.ts";
 import type { Tracer } from "./tracing.ts";
@@ -48,6 +49,16 @@ Rules:
 - Do not change test files unless the issue says the tests themselves are wrong.
 - Output no other commentary outside the FILE blocks.
 `;
+
+/**
+ * The grep arm sees a file tree and only the files that matched the issue.
+ * Same answer format as bare, so the two are directly comparable.
+ */
+export const GREP_SYSTEM_PROMPT = BARE_SYSTEM_PROMPT.replace(
+  "You will be given a bug report and the contents of the repository's files.",
+  "You will be given a bug report, a file tree, and the contents of some files.\n" +
+    "Files that were not retrieved are listed by path only; you cannot read them.",
+);
 
 const FILE_BLOCK = /### FILE:\s+(\S+)\s*\n```(?:[^\n]*)\n(.*?)```/gs;
 
@@ -165,6 +176,22 @@ export function buildUserPrompt(issueText: string, ctx: BareContext): string {
   return parts.join("");
 }
 
+export function buildGrepPrompt(issueText: string, ctx: GrepSelection): string {
+  const parts = ["# Issue\n", issueText.trim(), "\n\n# Repository tree\n"];
+  for (const entry of ctx.tree) parts.push(`- ${entry.path} (${entry.chars} chars)\n`);
+  const words = ctx.keywords.map((k) => `\`${k}\``).join(", ") || "(none found)";
+  parts.push(`\n# Files the issue search selected: ${words}\n`);
+  for (const [rel, content] of Object.entries(ctx.included).sort(([a], [b]) => a.localeCompare(b))) {
+    const lang = rel.endsWith(".ts") || rel.endsWith(".mts") ? "ts" : rel.endsWith(".json") ? "json" : "";
+    parts.push(`\n### FILE: ${rel}\n\`\`\`${lang}\n${content}\n\`\`\`\n`);
+  }
+  if (ctx.omitted.length > 0) {
+    parts.push("\n# Files not shown (no keyword match, or over the context limit)\n");
+    for (const o of ctx.omitted) parts.push(`- ${o.path} (${o.chars} chars)\n`);
+  }
+  return parts.join("");
+}
+
 export function parseReplacements(text: string): Record<string, string> {
   if (!text) return {};
   const patches: Record<string, string> = {};
@@ -190,7 +217,66 @@ export type BareOptions = {
   contextCapChars?: number;
 };
 
-export async function runBare(
+export type OneShotMode = "bare" | "grep";
+
+type OneShotPrompt = {
+  messages: ChatMessage[];
+  contextEvent: string;
+  contextFields: Record<string, unknown>;
+  fileCount: number;
+};
+
+/** Build the system + user prompt pair for a one-shot arm. */
+function buildOneShotPrompt(
+  mode: OneShotMode,
+  files: Record<string, string>,
+  issueText: string,
+  capChars: number,
+): OneShotPrompt {
+  if (mode === "grep") {
+    const selection = selectGrepContext(files, issueText, capChars);
+    return {
+      messages: [
+        { role: "system", content: GREP_SYSTEM_PROMPT },
+        { role: "user", content: buildGrepPrompt(issueText, selection) },
+      ],
+      contextEvent: "grep_context",
+      contextFields: {
+        cap_chars: selection.capChars,
+        total_chars: selection.totalChars,
+        included_chars: selection.includedChars,
+        keywords: selection.keywords,
+        tree_size: selection.tree.length,
+        included: Object.keys(selection.included),
+        omitted: selection.omitted.map((o) => o.path),
+      },
+      fileCount: Object.keys(selection.included).length,
+    };
+  }
+  const ctx = selectBareContext(files, capChars);
+  return {
+    messages: [
+      { role: "system", content: BARE_SYSTEM_PROMPT },
+      { role: "user", content: buildUserPrompt(issueText, ctx) },
+    ],
+    contextEvent: "bare_context",
+    contextFields: {
+      cap_chars: ctx.capChars,
+      total_chars: ctx.totalChars,
+      included_chars: ctx.includedChars,
+      included: Object.keys(ctx.included),
+      omitted: ctx.omitted,
+    },
+    fileCount: Object.keys(ctx.included).length,
+  };
+}
+
+/**
+ * One-shot arms share everything after prompt construction: one completion,
+ * the same `### FILE:` format, the same apply step, the same final test run.
+ */
+export async function runOneShot(
+  mode: OneShotMode,
   model: ModelClient,
   sandbox: Sandbox,
   issueText: string,
@@ -199,21 +285,17 @@ export async function runBare(
 ): Promise<BareResult> {
   const testTimeout = options.testTimeout ?? 60;
   const files = collectSourceFiles(sandbox.workdir);
-  const ctx = selectBareContext(files, options.contextCapChars ?? DEFAULT_CONTEXT_CAP_CHARS);
-  const messages: ChatMessage[] = [
-    { role: "system", content: BARE_SYSTEM_PROMPT },
-    { role: "user", content: buildUserPrompt(issueText, ctx) },
-  ];
+  const built = buildOneShotPrompt(
+    mode,
+    files,
+    issueText,
+    options.contextCapChars ?? DEFAULT_CONTEXT_CAP_CHARS,
+  );
+  const messages = built.messages;
   const tRun = performance.now();
-  tracer.event("run_start", { mode: "bare", file_count: Object.keys(ctx.included).length });
-  tracer.event("bare_context", {
-    cap_chars: ctx.capChars,
-    total_chars: ctx.totalChars,
-    included_chars: ctx.includedChars,
-    included: Object.keys(ctx.included),
-    omitted: ctx.omitted,
-  });
-  tracer.event("model_request", { step: 1, message_count: messages.length, mode: "bare" });
+  tracer.event("run_start", { mode, file_count: built.fileCount });
+  tracer.event(built.contextEvent, built.contextFields);
+  tracer.event("model_request", { step: 1, message_count: messages.length, mode });
   const t0 = performance.now();
   let response;
   try {
@@ -228,7 +310,7 @@ export async function runBare(
       duration_ms: round2(performance.now() - t0),
     });
     tracer.event("run_end", {
-      mode: "bare",
+      mode,
       success: false,
       steps: 1,
       duration_s: Number(durationS.toFixed(4)),
@@ -250,9 +332,9 @@ export async function runBare(
   const patches = parseReplacements(response.content || "");
   if (Object.keys(patches).length === 0) {
     const durationS = (performance.now() - tRun) / 1000;
-    const summary = "Bare model returned no ### FILE: replacement blocks.";
+    const summary = `${mode === "grep" ? "Grep" : "Bare"} model returned no ### FILE: replacement blocks.`;
     tracer.event("run_end", {
-      mode: "bare",
+      mode,
       success: false,
       steps: 1,
       duration_s: Number(durationS.toFixed(4)),
@@ -270,7 +352,7 @@ export async function runBare(
     const testOutput = await tools.runTests();
     tracer.event("tool_result", {
       step: 1,
-      id: "bare_tests",
+      id: `${mode}_tests`,
       name: "run_tests",
       ok: true,
       result: testOutput,
@@ -280,7 +362,7 @@ export async function runBare(
     const durationS = (performance.now() - tRun) / 1000;
     const summary = `Applied ${applied.length} file replacement(s); ${passed ? "tests passed." : "tests failed."}`;
     tracer.event("run_end", {
-      mode: "bare",
+      mode,
       success: passed,
       steps: 1,
       duration_s: Number(durationS.toFixed(4)),
@@ -302,7 +384,7 @@ export async function runBare(
     const durationS = (performance.now() - tRun) / 1000;
     const message = err instanceof SandboxError ? err.message : String(err);
     tracer.event("run_end", {
-      mode: "bare",
+      mode,
       success: false,
       steps: 1,
       duration_s: Number(durationS.toFixed(4)),
@@ -311,6 +393,28 @@ export async function runBare(
     });
     return fail(durationS, message, "apply_error", patches, response.usage);
   }
+}
+
+/** Paste-all one-shot baseline (the original `bare` arm). */
+export function runBare(
+  model: ModelClient,
+  sandbox: Sandbox,
+  issueText: string,
+  tracer: Tracer,
+  options: BareOptions = {},
+): Promise<BareResult> {
+  return runOneShot("bare", model, sandbox, issueText, tracer, options);
+}
+
+/** Grep-style retrieval arm: same answer format, information found not given. */
+export function runGrep(
+  model: ModelClient,
+  sandbox: Sandbox,
+  issueText: string,
+  tracer: Tracer,
+  options: BareOptions = {},
+): Promise<BareResult> {
+  return runOneShot("grep", model, sandbox, issueText, tracer, options);
 }
 
 function fail(

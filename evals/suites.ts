@@ -17,15 +17,21 @@ import { fileURLToPath } from "node:url";
 const thisFile = fileURLToPath(import.meta.url);
 export const EVALS_DIR = path.dirname(thisFile);
 
-export type SuiteName = "toy" | "hard";
+export type SuiteName = "toy" | "hard" | "large";
 
 export type Suite = {
   name: SuiteName;
   casesDir: string;
-  /** Where reference fixes live (hard suite only). */
+  /** Where reference fixes live (not the toy suite). */
   referencesDir: string | null;
   /** Default max model rounds for the harness on this suite. */
   maxSteps: number;
+  /**
+   * Character cap for the one-shot context on this suite. Undefined means the
+   * runner's default (60,000). The `large` suite sets a smaller cap so a
+   * committed fixture can stand in for a repo several times bigger than it.
+   */
+  bareContextCap?: number;
   description: string;
 };
 
@@ -44,8 +50,18 @@ export const SUITES: Record<SuiteName, Suite> = {
     maxSteps: 25,
     description: "multi-file bugs, vague reports, and a vendored real library",
   },
+  large: {
+    name: "large",
+    casesDir: path.join(EVALS_DIR, "cases-large"),
+    referencesDir: path.join(EVALS_DIR, "references", "large"),
+    maxSteps: 25,
+    // The case is ~30k chars. A 12k cap emulates a repo ~2.5x larger than the
+    // fixture: paste-all has to drop files, so the arms stop being equivalent.
+    bareContextCap: 12_000,
+    description: "repos too large for the paste-all context window",
+  },
 };
 
 export function isSuiteName(value: string): value is SuiteName {
-  return value === "toy" || value === "hard";
+  return value === "toy" || value === "hard" || value === "large";
 }

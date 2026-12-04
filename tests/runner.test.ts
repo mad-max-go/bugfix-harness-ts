@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { aggregate, renderMarkdown, runOnce, type RunRecord } from "../evals/runner.ts";
+import { MODES, aggregate, renderMarkdown, runOnce, type RunRecord } from "../evals/runner.ts";
 import { SUITES } from "../evals/suites.ts";
 
 const rec = (over: Partial<RunRecord>): RunRecord => ({
@@ -27,10 +27,12 @@ describe("aggregate / renderMarkdown", () => {
       rec({ pass: 1, passed: true, steps: 1, timeS: 2, totalTokens: 100 }),
       rec({ pass: 2, passed: false, steps: 3, timeS: 4, totalTokens: 300 }),
       rec({ mode: "harness", passed: true, steps: 6, timeS: 10, totalTokens: 1000 }),
+      rec({ mode: "grep", passed: false, steps: 1, timeS: 3, totalTokens: 700 }),
     ];
     const bare = aggregate(records, "bare", "c1");
     expect(bare).toMatchObject({ runs: 2, passes: 1, meanSteps: 2, meanTimeS: 3, meanTokens: 200, totalTokens: 400 });
     expect(aggregate(records, "harness")).toMatchObject({ runs: 1, passes: 1, meanTokens: 1000 });
+    expect(aggregate(records, "grep")).toMatchObject({ runs: 1, passes: 0, meanTokens: 700 });
   });
 
   it("a missing usage is reported as n/a, not 0", () => {
@@ -55,25 +57,58 @@ describe("aggregate / renderMarkdown", () => {
     expect(md).toContain("not** real model results");
     expect(md).toContain("1/1");
   });
+
+  it("reports every arm, not just bare and harness", () => {
+    const records = MODES.map((mode) => rec({ mode }));
+    const md = renderMarkdown(records, {
+      suite: SUITES.large,
+      scripted: false,
+      elapsedS: 1,
+      passesRequested: 1,
+      passesCompleted: 1,
+      stoppedForBudget: false,
+      tokenBudget: null,
+      contextCapChars: 12000,
+      maxSteps: 25,
+      model: "test-model",
+    });
+    for (const mode of MODES) {
+      expect(md).toContain(`**${mode} pass rate:**`);
+    }
+    expect(md).toContain("| Case | bare | grep | harness |");
+  });
 });
 
-describe("scripted hard-suite smoke test", () => {
-  it("replays a reference fix in both modes and the tests pass", async () => {
-    const out = mkdtempSync(path.join(os.tmpdir(), "harness-test-"));
-    const caseDir = path.join(SUITES.hard.casesDir, "mf2_booking_slots");
-    for (const mode of ["bare", "harness"] as const) {
-      const r = await runOnce(caseDir, mode, 1, {
-        suite: SUITES.hard,
-        scripted: true,
-        outDir: out,
-        preferDocker: false,
-        testTimeout: 60,
-        maxSteps: 25,
-        contextCapChars: 60000,
-      });
-      expect(r.passed, `${mode}: ${r.summary}`).toBe(true);
-    }
-    const trace = readFileSync(path.join(out, "traces/hard/mf2_booking_slots_bare_p1.jsonl"), "utf8");
-    expect(trace).toContain("bare_context");
-  }, 60_000);
+describe("scripted suite smoke test", () => {
+  for (const [suiteName, caseName, maxSteps] of [
+    ["hard", "mf2_booking_slots", 25],
+    ["large", "lg1_stable_paging", 25],
+  ] as const) {
+    it(`replays a ${suiteName} reference fix in every arm and the tests pass`, async () => {
+      const out = mkdtempSync(path.join(os.tmpdir(), "harness-test-"));
+      const caseDir = path.join(SUITES[suiteName].casesDir, caseName);
+      for (const mode of MODES) {
+        const r = await runOnce(caseDir, mode, 1, {
+          suite: SUITES[suiteName],
+          scripted: true,
+          outDir: out,
+          preferDocker: false,
+          testTimeout: 60,
+          maxSteps,
+          contextCapChars: SUITES[suiteName].bareContextCap ?? 60000,
+        });
+        expect(r.passed, `${mode}: ${r.summary}`).toBe(true);
+      }
+      const trace = readFileSync(
+        path.join(out, `traces/${suiteName}/${caseName}_bare_p1.jsonl`),
+        "utf8",
+      );
+      expect(trace).toContain("bare_context");
+      const grepTrace = readFileSync(
+        path.join(out, `traces/${suiteName}/${caseName}_grep_p1.jsonl`),
+        "utf8",
+      );
+      expect(grepTrace).toContain("grep_context");
+    }, 90_000);
+  }
 });

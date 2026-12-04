@@ -73,18 +73,24 @@ export async function verifySuite(suiteName: SuiteName = "hard"): Promise<Verifi
 }
 
 async function main(): Promise<number> {
-  const results = await verifySuite("hard");
   let bad = 0;
-  for (const r of results) {
-    const ok = r.problems.length === 0;
-    if (!ok) bad += 1;
-    console.log(
-      `${ok ? "OK  " : "FAIL"} ${r.name}: before=${r.failsBefore ? `fails (${r.failingTestsBefore} tests)` : "PASSES?!"} ` +
-        `after-reference=${r.passesAfter ? "passes" : "FAILS"} files=[${r.referenceFiles.join(", ")}]`,
-    );
-    for (const p of r.problems) console.log(`     problem: ${p}`);
+  let total = 0;
+  for (const suiteName of Object.keys(SUITES) as SuiteName[]) {
+    if (!SUITES[suiteName].referencesDir) continue;
+    console.log(`\n${suiteName} suite`);
+    const results = await verifySuite(suiteName);
+    total += results.length;
+    for (const r of results) {
+      const ok = r.problems.length === 0;
+      if (!ok) bad += 1;
+      console.log(
+        `${ok ? "OK  " : "FAIL"} ${r.name}: before=${r.failsBefore ? `fails (${r.failingTestsBefore} tests)` : "PASSES?!"} ` +
+          `after-reference=${r.passesAfter ? "passes" : "FAILS"} files=[${r.referenceFiles.join(", ")}]`,
+      );
+      for (const p of r.problems) console.log(`     problem: ${p}`);
+    }
   }
-  console.log(`\n${results.length - bad}/${results.length} cases verified`);
+  console.log(`\n${total - bad}/${total} cases verified`);
   return bad === 0 ? 0 : 1;
 }
 
