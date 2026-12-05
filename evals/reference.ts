@@ -8,8 +8,9 @@
  *   2. For the --scripted plumbing test, a ScriptedModel replays the
  *      reference as if it were a model's answer.
  *
- * Reference fixes only replace files that already exist (the agent has no
- * "create file" tool), which keeps the scripted replay faithful.
+ * Reference fixes only replace files that already exist, replayed as
+ * edit_file. A fix that has to add a file is a toy-suite case whose
+ * playbook calls create_file instead.
  */
 
 import { cpSync, existsSync, readdirSync, readFileSync, statSync } from "node:fs";

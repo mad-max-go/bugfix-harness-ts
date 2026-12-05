@@ -60,6 +60,18 @@ export function factorial(n: number): number {
 }
 `;
 
+const FIXED_FORMAT_CENTS = [
+  "/** Format an integer number of cents as a dollar string. */",
+  "export function formatCents(cents: number): string {",
+  '  const sign = cents < 0 ? "-" : "";',
+  "  const abs = Math.abs(cents);",
+  "  const dollars = Math.floor(abs / 100);",
+  "  const rem = abs % 100;",
+  "  return `${sign}$${dollars}.${String(rem).padStart(2, \"0\")}`;",
+  "}",
+  "",
+].join("\n");
+
 function bareReply(filePath: string, contents: string): ModelResponse {
   return {
     content: `### FILE: ${filePath}\n\`\`\`ts\n${contents}\`\`\`\n`,
@@ -149,6 +161,25 @@ export const PLAYBOOKS: Record<
       "fact",
     ),
     bare: bareReply("factorial.ts", FIXED_FACTORIAL),
+  },
+  "06_format_cents": {
+    sourceFile: "formatCents.ts",
+    harness: [
+      responseWithTool("list_files", { path: "." }, { callId: "cents_list" }),
+      responseWithTool("read_file", { path: "formatCents.test.ts" }, { callId: "cents_read" }),
+      responseWithTool(
+        "create_file",
+        { path: "formatCents.ts", contents: FIXED_FORMAT_CENTS },
+        { callId: "cents_create" },
+      ),
+      responseWithTool("run_tests", {}, { callId: "cents_tests" }),
+      responseWithTool(
+        "finish",
+        { summary: "Added formatCents.ts; tests passed.", success: true },
+        { callId: "cents_finish" },
+      ),
+    ],
+    bare: bareReply("formatCents.ts", FIXED_FORMAT_CENTS),
   },
 };
 

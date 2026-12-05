@@ -16,9 +16,10 @@ TypeScript tree is the one intended for day-to-day use.
 The agent is a `for` loop, not a framework. It starts a conversation with a
 short system prompt plus the bug report. Each step, it sends that conversation
 to a model. If the model replies with *tool calls* (list files, read a file,
-search, edit a file, run tests, or finish), the harness runs those tools in a
-copied sandbox, appends the results to the conversation, and repeats. The loop
-stops when the model calls `finish`, or when it hits a max-step limit.
+search, edit a file, create a file, run tests, or finish), the harness runs
+those tools in a copied sandbox, appends the results to the conversation, and
+repeats. The loop stops when the model calls `finish`, or when it hits a
+max-step limit.
 
 The eval runner also has two *one-shot* baselines. **Bare** shows the model the
 issue and every source file that fits under a character cap, and asks for
@@ -121,7 +122,7 @@ Other flags: `--only CASE`, `--out DIR`, `--max-steps N`,
 
 | Suite | Folder | What it is | Harness step limit | One-shot context cap |
 |---|---|---|---|---|
-| `toy` (default) | `evals/cases/` | 5 tiny single-file bugs | 15 | 60,000 chars |
+| `toy` (default) | `evals/cases/` | 6 tiny bugs; one needs a new file | 15 | 60,000 chars |
 | `hard` | `evals/cases-hard/` | 5 multi-file bugs, 4 vague reports, 3 real-library bugs | 25 | 60,000 chars |
 | `large` | `evals/cases-large/` | repos too big to paste into one prompt | 25 | 12,000 chars |
 
@@ -213,7 +214,8 @@ place; this is a second line of defence.
 ```
 src/                agent loop, tools, sandbox, models, tracing, CLI
   agent.ts          messages → model → tool calls → results → repeat
-  tools.ts          list_files, read_file, search, edit_file, run_tests, finish
+  create-file.ts    create_file (new file only; refuses escapes and overwrites)
+  tools.ts          list_files, read_file, search, edit_file, create_file, run_tests, finish
   sandbox.ts        temp copy of the repo; docker or subprocess runner
   models.ts         OpenAI-compatible client + ScriptedModel
   tracing.ts        JSONL event log
@@ -224,7 +226,7 @@ src/                agent loop, tools, sandbox, models, tracing, CLI
   cli.ts            npx tsx src/cli.ts
   test-runner.ts    how tests are started inside the sandbox
 evals/
-  cases/            toy suite: five tiny buggy TypeScript repos (issue.md + tests)
+  cases/            toy suite: tiny buggy TypeScript repos (issue.md + tests)
   cases-hard/       hard suite: 12 multi-file / vague / real-library cases
   cases-large/      large suite: repos too big for the one-shot context cap
   references/hard/  reference fixes for the hard suite (never given to a model)
@@ -242,8 +244,8 @@ tests/              Vitest unit tests for the harness itself
 ## Sandbox isolation (be honest)
 
 The agent never gets a general shell. The only command tool is `run_tests`
-(`node --test`), plus file list/read/search/edit, all constrained to a copied
-tree.
+(`node --test`), plus file list/read/search/edit/create, all constrained to a
+copied tree.
 
 Eval cases have no npm dependencies of their own. Their tests use Node’s
 built-in test runner, so the sandbox does not need to download packages.
@@ -281,7 +283,7 @@ Pass `--no-docker` to force the subprocess fallback.
 - Add more eval cases under `evals/cases/` (issue.md + a failing `*.test.ts`).
 - Tighten the sandbox (seccomp, read-only mounts, dropping capabilities).
 - Stream tokens, cap cost per run, or retry on malformed tool arguments.
-- Teach `edit_file` a create-file / patch mode if exact replace gets clumsy.
+- Teach `edit_file` a patch mode if exact replace gets clumsy.
 
 ## License
 
