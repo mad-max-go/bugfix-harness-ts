@@ -1,25 +1,35 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-// The module is not in the repo until the fix creates it. A static import
-// would fail the harness typecheck, so the missing file is an expected error.
-// @ts-expect-error formatCents.ts is intentionally absent.
-import { formatCents } from "./formatCents.ts";
 
-test("zero", () => {
-  assert.equal(formatCents(0), "$0.00");
+// Loaded at runtime so a missing file is an assertion failure, not a crash
+// while the test file itself is imported. The specifier is not a literal so
+// the harness typecheck does not require formatCents.ts to exist yet.
+async function formatCents(cents: number): Promise<string> {
+  const spec: string = "./formatCents.ts";
+  let mod: { formatCents: (n: number) => string };
+  try {
+    mod = (await import(spec)) as { formatCents: (n: number) => string };
+  } catch {
+    assert.fail("formatCents.ts is missing");
+  }
+  return mod.formatCents(cents);
+}
+
+test("zero", async () => {
+  assert.equal(await formatCents(0), "$0.00");
 });
 
-test("under a dollar", () => {
-  assert.equal(formatCents(5), "$0.05");
-  assert.equal(formatCents(99), "$0.99");
+test("under a dollar", async () => {
+  assert.equal(await formatCents(5), "$0.05");
+  assert.equal(await formatCents(99), "$0.99");
 });
 
-test("dollars and cents", () => {
-  assert.equal(formatCents(100), "$1.00");
-  assert.equal(formatCents(199), "$1.99");
+test("dollars and cents", async () => {
+  assert.equal(await formatCents(100), "$1.00");
+  assert.equal(await formatCents(199), "$1.99");
 });
 
-test("negative", () => {
-  assert.equal(formatCents(-50), "-$0.50");
-  assert.equal(formatCents(-101), "-$1.01");
+test("negative", async () => {
+  assert.equal(await formatCents(-50), "-$0.50");
+  assert.equal(await formatCents(-101), "-$1.01");
 });
