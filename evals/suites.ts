@@ -54,7 +54,10 @@ export const SUITES: Record<SuiteName, Suite> = {
     name: "large",
     casesDir: path.join(EVALS_DIR, "cases-large"),
     referencesDir: path.join(EVALS_DIR, "references", "large"),
-    maxSteps: 25,
+    // 40 rounds, not 25. A repo this size can spend several steps following
+    // a failing test into a helper, and still need one wrong edit plus a retry.
+    // The one-shot arms do not use this limit; they use bareContextCap.
+    maxSteps: 40,
     // The case is ~30k chars. A 12k cap emulates a repo ~2.5x larger than the
     // fixture: paste-all has to drop files, so the arms stop being equivalent.
     bareContextCap: 12_000,

@@ -80,10 +80,11 @@ describe("aggregate / renderMarkdown", () => {
 });
 
 describe("scripted suite smoke test", () => {
-  for (const [suiteName, caseName, maxSteps] of [
-    ["hard", "mf2_booking_slots", 25],
-    ["large", "lg1_stable_paging", 25],
+  for (const [suiteName, caseName] of [
+    ["hard", "mf2_booking_slots"],
+    ["large", "lg1_stable_paging"],
   ] as const) {
+    const maxSteps = SUITES[suiteName].maxSteps;
     it(`replays a ${suiteName} reference fix in every arm and the tests pass`, async () => {
       const out = mkdtempSync(path.join(os.tmpdir(), "harness-test-"));
       const caseDir = path.join(SUITES[suiteName].casesDir, caseName);
