@@ -2,12 +2,20 @@ import { readFileSync, mkdtempSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { Agent } from "../src/agent.ts";
+import { Agent, decideFinish } from "../src/agent.ts";
 import { responseWithTool, ScriptedModel } from "../src/models.ts";
 import { Sandbox } from "../src/sandbox.ts";
 import { Tools } from "../src/tools.ts";
 import { Tracer } from "../src/tracing.ts";
 import { writeTinyRepo } from "./helpers.ts";
+
+describe("decideFinish", () => {
+  it("stops when tests passed, and reminds only once when they have not", () => {
+    expect(decideFinish(true, 0)).toBe("stop");
+    expect(decideFinish(false, 0)).toBe("remind");
+    expect(decideFinish(false, 1)).toBe("stop");
+  });
+});
 
 describe("Agent loop", () => {
   it("fixes a tiny repo with a scripted sequence of tool calls", async () => {
@@ -48,6 +56,8 @@ describe("Agent loop", () => {
     expect(text).toContain("tool_call");
     expect(text).toContain("tool_result");
     expect(text).toContain("run_end");
+    expect(text).toContain("opening_tests");
+    expect(text).not.toContain("Not finished");
   });
 
   it("stops at the max-step limit when the model never finishes", async () => {
@@ -69,5 +79,29 @@ describe("Agent loop", () => {
       await tracer.close();
       box.close();
     }
+  });
+
+  it("sends the model back once when it claims success before tests pass", async () => {
+    const repo = writeTinyRepo(mkdtempSync(path.join(os.tmpdir(), "harness-test-")));
+    const model = new ScriptedModel([
+      responseWithTool("finish", { summary: "I think it is fixed.", success: true }, { callId: "early" }),
+      responseWithTool("finish", { summary: "Giving up.", success: false }, { callId: "later" }),
+    ]);
+    const trace = path.join(mkdtempSync(path.join(os.tmpdir(), "harness-test-")), "early.jsonl");
+    const box = new Sandbox(repo, { preferDocker: false });
+    const tracer = new Tracer(trace);
+    try {
+      const result = await new Agent(model, new Tools(box), tracer, { maxSteps: 5 }).run("fix it");
+      expect(result.finished).toBe(true);
+      expect(result.success).toBe(false);
+      expect(result.steps).toBe(2);
+      expect(result.reason).toBe("finish");
+    } finally {
+      await tracer.close();
+      box.close();
+    }
+    const text = readFileSync(trace, "utf8");
+    expect(text).toContain("Not finished");
+    expect(text).toContain("opening_tests");
   });
 });

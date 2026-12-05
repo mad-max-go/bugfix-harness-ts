@@ -1,9 +1,9 @@
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Sandbox } from "../src/sandbox.ts";
-import { TOOL_SCHEMAS, Tools } from "../src/tools.ts";
+import { TOOL_SCHEMAS, Tools, explainMissingEdit } from "../src/tools.ts";
 import { writeTinyRepo } from "./helpers.ts";
 
 const boxes: Sandbox[] = [];
@@ -41,6 +41,41 @@ describe("Tools", () => {
     const tools = makeTools();
     expect(tools.search("return a - b")).toContain("add.ts:");
     expect(tools.search("definitely-not-here")).toBe("no matches");
+  });
+
+  it("searches case-insensitively, matches paths, and treats bad regex as literal text", () => {
+    const tools = makeTools();
+    expect(tools.search("RETURN A - B")).toContain("add.ts:");
+    expect(tools.search("add.ts")).toContain("add.ts: path matches");
+    const literal = tools.search("(");
+    expect(literal).toContain("literal text");
+    expect(literal).toContain("add.ts:");
+    expect(tools.search("return a - b", ".", true)).toContain("add.ts:");
+    expect(tools.search("RETURN A - B", ".", true)).toBe("no matches");
+  });
+
+  it("reads a line range without line-number prefixes", () => {
+    const tools = makeTools();
+    const slice = tools.readFile("add.ts", 2, 2);
+    expect(slice).toContain("lines 2-2 of");
+    expect(slice).toContain("return a - b");
+    expect(slice).not.toContain("export function");
+    expect(tools.readFile("add.ts")).toContain("export function add");
+  });
+
+  it("quotes a nearby line when an edit misses because of spacing", () => {
+    const tools = makeTools();
+    const file = tools.readFile("add.ts");
+    expect(explainMissingEdit(file, "return a -  b")).toContain("return a - b");
+  });
+
+  it("suggests search instead of reading when a directory has many files", () => {
+    const tools = makeTools();
+    for (let i = 0; i < 10; i++) {
+      writeFileSync(`${tools.sandbox.workdir}/extra${i}.ts`, "export const n = 1;\n");
+    }
+    const listing = tools.listFiles(".");
+    expect(listing).toContain("Search for a name before reading them all");
   });
 
   it("edit_file copies new_str verbatim, including $$ and $& (regression)", async () => {
@@ -105,6 +140,9 @@ describe("Tools", () => {
     const tools = makeTools();
     const failed = await tools.runTests();
     expect(failed.startsWith("TESTS_FAILED")).toBe(true);
+    expect(failed).toContain("1 failed, 0 passed");
+    expect(failed).toContain("add.test.ts");
+    expect(failed).toContain("--- full output ---");
     tools.editFile("add.ts", "return a - b", "return a + b");
     const passed = await tools.runTests();
     expect(passed.startsWith("TESTS_PASSED")).toBe(true);

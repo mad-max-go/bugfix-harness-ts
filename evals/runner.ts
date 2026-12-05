@@ -37,7 +37,8 @@ export type Mode = "bare" | "grep" | "harness";
  * The three arms, cheapest information first:
  *   bare    – paste in every file that fits under the cap
  *   grep    – show the tree plus only the files an issue-keyword search found
- *   harness – the tool loop; nothing is given, everything must be fetched
+ *   harness – the tool loop; it sees the file list and a test summary, then
+ *             reads whatever else it needs
  */
 export const MODES: readonly Mode[] = ["bare", "grep", "harness"];
 

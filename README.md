@@ -14,11 +14,17 @@ TypeScript tree is the one intended for day-to-day use.
 ## How it works
 
 The agent is a `for` loop, not a framework. It starts a conversation with a
-short system prompt plus the bug report. Each step, it sends that conversation
-to a model. If the model replies with *tool calls* (list files, read a file,
+short system prompt, the bug report, the file list, and a short summary of
+the tests as they fail right now. Each step, it sends that conversation to a
+model. If the model replies with *tool calls* (list files, read a file,
 search, edit a file, run tests, or finish), the harness runs those tools in a
-copied sandbox, appends the results to the conversation, and repeats. The loop
-stops when the model calls `finish`, or when it hits a max-step limit.
+copied sandbox, appends the results, and repeats.
+
+Two pieces of bookkeeping keep the loop useful once the repo does not fit in
+one prompt. Old tool results are shortened when the conversation gets long, so
+later steps still focus on the files just read. And a claim that the bug is
+fixed is not accepted until the latest test run passed — the model gets one
+reminder, then it may stop anyway. The loop also stops at a max-step limit.
 
 The eval runner also has two *one-shot* baselines. **Bare** shows the model the
 issue and every source file that fits under a character cap, and asks for
@@ -123,7 +129,7 @@ Other flags: `--only CASE`, `--out DIR`, `--max-steps N`,
 |---|---|---|---|---|
 | `toy` (default) | `evals/cases/` | 5 tiny single-file bugs | 15 | 60,000 chars |
 | `hard` | `evals/cases-hard/` | 5 multi-file bugs, 4 vague reports, 3 real-library bugs | 25 | 60,000 chars |
-| `large` | `evals/cases-large/` | repos too big to paste into one prompt | 25 | 12,000 chars |
+| `large` | `evals/cases-large/` | repos too big to paste into one prompt | 40 | 12,000 chars |
 
 Every case is a small project with `issue.md` and `node:test` tests that fail
 before the fix.
@@ -163,6 +169,9 @@ The large-suite case, `lg1_stable_paging`, is a ~27k-character storefront. The
 symptom is a best-seller list that reorders between requests; the root cause is
 a comparator with no tie-break in `src/util/sort.ts`, three directories away
 from the file that builds the page. 6 of its 9 tests fail before the fix.
+With the suite's 12,000-character cap, both one-shot arms omit
+`src/util/sort.ts`: they can see the paging code and the tests, but not the
+broken comparator. The harness can still open that file.
 
 ### How the bare arm builds its context
 
@@ -213,6 +222,8 @@ place; this is a second line of defence.
 ```
 src/                agent loop, tools, sandbox, models, tracing, CLI
   agent.ts          messages → model → tool calls → results → repeat
+  context.ts        shorten old tool results when the conversation grows
+  test-summary.ts   short "what failed" header for test output
   tools.ts          list_files, read_file, search, edit_file, run_tests, finish
   sandbox.ts        temp copy of the repo; docker or subprocess runner
   models.ts         OpenAI-compatible client + ScriptedModel

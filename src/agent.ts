@@ -1,37 +1,50 @@
 /**
  * The agent loop — the heart of this project, in plain language:
  *
- *   1. Start a conversation with the issue text and a short system prompt.
+ *   1. Start a conversation with the issue, the file list, and a summary of
+ *      the tests as they fail right now.
  *   2. Send that conversation to the model.
  *   3. If the model asks to use a tool (read a file, edit, run tests, …),
  *      we run the tool, append the result, and go back to step 2.
  *   4. Stop when the model calls "finish", or when we hit the step limit.
  *
+ * Two pieces of bookkeeping matter once the repo no longer fits in one prompt:
+ *
+ *   - Old tool results are shortened (see context.ts) so a long exploration
+ *     does not crowd out the file the model is about to edit.
+ *   - "I'm done, and it works" is not accepted until the latest test run
+ *     actually passed. The model gets one reminder, then it may stop anyway
+ *     so a stuck run cannot loop forever.
+ *
  * There is no agent framework here: just a for-loop and a list of messages.
  */
 
+import { messageChars, shrinkConversation } from "./context.ts";
 import type { ChatMessage, ModelClient, ModelResponse, Usage } from "./models.ts";
 import { ModelError, toAssistantMessage } from "./models.ts";
+import { briefTestResult } from "./test-summary.ts";
 import { TOOL_SCHEMAS, Tools } from "./tools.ts";
 import type { Tracer } from "./tracing.ts";
 
-export const SYSTEM_PROMPT = `You are a careful bug-fix agent working in a local repository snapshot.
+export const SYSTEM_PROMPT = `You are a careful bug-fix agent working in a copy of a repository.
 
-You will be given a bug report (a GitHub issue or a text file). Use the tools to
-inspect the code, make the smallest correct edit, and run tests.
+You will be given a bug report, the list of files, and a summary of the tests as they stand now. Use the tools to inspect the code, make the smallest correct edit, and run the tests.
 
-Rules:
-- Stay inside the repository. Paths are relative to the repo root.
-- Prefer a unique, exact string replacement with edit_file. If a string is not
-  unique, include more surrounding context and try again.
+How to work:
+- Start from a failing test. Open that test file, then the function it calls, then the helpers that function imports. The bug is often in a helper, not in the file that shows the symptom.
+- Do not read every file. Search for a function or file name first.
+- Prefer a small, exact edit_file change. If old_str is not found or is not unique, read the file again and copy the exact text, including spaces.
 - Do not change tests unless the issue says the tests themselves are wrong.
-- Run tests after you edit. If they fail, keep going until they pass or you
-  are stuck.
-- When you are done — tests passing or not — call the finish tool with a short
-  summary and success=true only if the tests passed.
+- After every edit, run_tests. If they fail, read the failure and keep going.
+- Call finish with success=true only after the latest run_tests reported TESTS_PASSED. If you are stuck, call finish with success=false.
+
+Stay inside the repository. Paths are relative to the repo root.
 `;
 
 export const MAX_STEPS_DEFAULT = 15;
+
+/** How many times we send the model back to work after it tries to finish early. */
+const FINISH_REMINDERS = 1;
 
 export type AgentResult = {
   finished: boolean;
@@ -69,24 +82,36 @@ export class Agent {
   }
 
   async run(issueText: string): Promise<AgentResult> {
-    const messages: ChatMessage[] = [
-      { role: "system", content: this.systemPrompt },
-      {
-        role: "user",
-        content:
-          "Fix the following issue in the repository.\n\n" +
-          `${issueText.trim()}\n\n` +
-          "Use the tools to inspect and edit the code, run tests, and call finish when you are done.",
-      },
-    ];
     const tRun = performance.now();
     this.tracer.event("run_start", { mode: "harness", max_steps: this.maxSteps });
+    const opening = await this.openingMessage(issueText);
+    const messages: ChatMessage[] = [
+      { role: "system", content: this.systemPrompt },
+      { role: "user", content: opening.text },
+    ];
+    // The tests we ran before the loop count: a later "success" claim has to
+    // beat this, not an imagined green run.
+    let testsPassed = opening.testsPassed;
+    let finishReminders = 0;
     let promptTokens = 0;
     let completionTokens = 0;
     let lastResponse: ModelResponse | null = null;
 
     for (let step = 1; step <= this.maxSteps; step++) {
-      this.tracer.event("model_request", { step, message_count: messages.length });
+      const shrunk = shrinkConversation(messages);
+      if (shrunk.shortened > 0) {
+        this.tracer.event("context_shrink", {
+          step,
+          shortened: shrunk.shortened,
+          before_chars: shrunk.before,
+          after_chars: shrunk.after,
+        });
+      }
+      this.tracer.event("model_request", {
+        step,
+        message_count: messages.length,
+        context_chars: messageChars(messages),
+      });
       const t0 = performance.now();
       let response: ModelResponse;
       try {
@@ -157,16 +182,26 @@ export class Agent {
         let ok: boolean;
         let resultText: string;
         if (tc.name === "finish") {
-          ok = true;
-          finishSummary = String(tc.arguments.summary ?? "");
-          finishSuccess = Boolean(tc.arguments.success);
-          resultText = `finished: ${finishSummary}`;
-          finished = true;
+          const decision = decideFinish(testsPassed, finishReminders);
+          if (decision === "remind") {
+            finishReminders += 1;
+            ok = true;
+            resultText = finishReminder();
+          } else {
+            ok = true;
+            finishSummary = String(tc.arguments.summary ?? "");
+            finishSuccess = Boolean(tc.arguments.success);
+            resultText = `finished: ${finishSummary}`;
+            finished = true;
+          }
         } else {
           const executed = await this.tools.execute(tc.name, tc.arguments);
           ok = executed.ok;
           resultText = executed.result;
-          if (tc.name === "run_tests") lastTestOutput = resultText;
+          if (tc.name === "run_tests" && ok) {
+            lastTestOutput = resultText;
+            testsPassed = testsPassedNow(resultText);
+          }
         }
         this.tracer.event("tool_result", {
           step,
@@ -214,6 +249,54 @@ export class Agent {
     return result;
   }
 
+  /**
+   * The model starts knowing the file list and which tests fail. That is the
+   * same information a person would collect before reading code, and it saves
+   * the first steps for the files that matter. It is not the file contents:
+   * those still have to be read with tools.
+   */
+  private async openingMessage(issueText: string): Promise<{ text: string; testsPassed: boolean }> {
+    const listed = await this.timedTool(0, "opening_list", "list_files", { path: "." });
+    const tested = await this.timedTool(0, "opening_tests", "run_tests", {});
+    const testsPassed = tested.ok && testsPassedNow(tested.result);
+    const testNote = tested.ok ? briefTestResult(tested.result) : tested.result;
+    const text = [
+      "Fix the following issue in the repository.",
+      "",
+      issueText.trim(),
+      "",
+      "Files in the repository:",
+      listed.result,
+      "",
+      "Tests just run (summary):",
+      testNote,
+      "",
+      "Trace a failing test into the code it calls, including helpers imported from other files. " +
+        "Search or read those files, make a small edit, run tests again, and call finish when you are done.",
+    ].join("\n");
+    return { text, testsPassed };
+  }
+
+  private async timedTool(
+    step: number,
+    id: string,
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<{ ok: boolean; result: string }> {
+    this.tracer.event("tool_call", { step, id, name, arguments: args });
+    const t0 = performance.now();
+    const executed = await this.tools.execute(name, args);
+    this.tracer.event("tool_result", {
+      step,
+      id,
+      name,
+      ok: executed.ok,
+      result: executed.result,
+      duration_ms: round2(performance.now() - t0),
+    });
+    return executed;
+  }
+
   private makeResult(
     partial: Omit<AgentResult, "testOutput"> & { testOutput?: string },
   ): AgentResult {
@@ -232,6 +315,30 @@ export class Agent {
       usage: usageDict(result.usageTotals),
     });
   }
+}
+
+/**
+ * Accept a finish when tests have passed, or when we have already reminded
+ * the model once. One reminder catches a premature "I'm done". A second
+ * finish is accepted so a stuck model can still stop.
+ */
+export function decideFinish(testsPassed: boolean, remindersSent: number): "stop" | "remind" {
+  if (testsPassed) return "stop";
+  if (remindersSent >= FINISH_REMINDERS) return "stop";
+  return "remind";
+}
+
+function finishReminder(): string {
+  return (
+    "Not finished. Tests have not passed yet, so the session stays open. " +
+    "Follow the failing test into the code it calls, including helpers imported from other files. " +
+    "Make a small edit, run_tests again, and call finish only after TESTS_PASSED. " +
+    "If you are truly stuck after that, call finish again with success=false."
+  );
+}
+
+function testsPassedNow(result: string): boolean {
+  return result.startsWith("TESTS_PASSED");
 }
 
 function sumUsage(prompt: number, completion: number): Usage {

@@ -60,7 +60,14 @@ export function formatEvent(event: Record<string, unknown>): string {
     return `${header}  ${extras}`.trimEnd();
   }
   if (kind === "model_request") {
-    return `${header}  step=${event.step}  messages=${event.message_count}`;
+    const chars = event.context_chars !== undefined ? `  chars=${event.context_chars}` : "";
+    return `${header}  step=${event.step}  messages=${event.message_count}${chars}`;
+  }
+  if (kind === "context_shrink") {
+    return (
+      `${header}  step=${event.step}  shortened=${event.shortened}  ` +
+      `${event.before_chars} -> ${event.after_chars} chars`
+    );
   }
   if (kind === "model_response") {
     const usage = (event.usage as Record<string, unknown> | null) || {};
