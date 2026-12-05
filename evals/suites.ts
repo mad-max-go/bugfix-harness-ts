@@ -2,7 +2,7 @@
  * The eval suites. Each suite is a folder of cases; each case is a small repo
  * with an issue.md and failing tests.
  *
- *   toy  – five tiny single-file bugs (evals/cases)
+ *   toy  – tiny bugs (evals/cases), including one whose fix is a new file
  *   hard – multi-file bugs, vague reports, and a vendored real library
  *          (evals/cases-hard)
  *
@@ -41,7 +41,7 @@ export const SUITES: Record<SuiteName, Suite> = {
     casesDir: path.join(EVALS_DIR, "cases"),
     referencesDir: null,
     maxSteps: 15,
-    description: "five tiny single-file bugs",
+    description: "tiny bugs, including one that needs a new file",
   },
   hard: {
     name: "hard",
