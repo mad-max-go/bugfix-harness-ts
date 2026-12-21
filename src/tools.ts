@@ -3,11 +3,12 @@
  * (so the model knows the name, arguments, and purpose of each one).
  *
  * There is no general "run a shell command" tool — only run_tests
- * (Node's built-in test runner) plus file list / read / search / edit.
+ * (Node's built-in test runner) plus file list / read / search / edit / create.
  */
 
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { CREATE_FILE_NAME, CREATE_FILE_SCHEMA, createFile } from "./create-file.ts";
 import { Sandbox, SandboxError, type CommandResult } from "./sandbox.ts";
 import { testCommand } from "./test-runner.ts";
 
@@ -112,6 +113,7 @@ export const TOOL_SCHEMAS: Record<string, unknown>[] = [
     },
     ["path", "old_str", "new_str"],
   ),
+  CREATE_FILE_SCHEMA,
   schema(
     "run_tests",
     "Run the repo's tests with Node's built-in test runner (`node --test`) and return the output. A zero exit code means the tests passed.",
@@ -164,6 +166,7 @@ export class Tools {
       read_file: (a) => this.readFile(String(a.path ?? "")),
       search: (a) => this.search(String(a.pattern ?? ""), String(a.path ?? ".")),
       edit_file: (a) => this.editFile(String(a.path ?? ""), String(a.old_str ?? ""), String(a.new_str ?? "")),
+      [CREATE_FILE_NAME]: (a) => createFile(this.sandbox, String(a.path ?? ""), a.contents),
       run_tests: () => this.runTests(),
     };
     const handler = handlers[name];

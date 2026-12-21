@@ -24,6 +24,8 @@ Rules:
 - Stay inside the repository. Paths are relative to the repo root.
 - Prefer a unique, exact string replacement with edit_file. If a string is not
   unique, include more surrounding context and try again.
+- Use create_file to add a file that does not exist yet. It will not overwrite
+  an existing file.
 - Do not change tests unless the issue says the tests themselves are wrong.
 - Run tests after you edit. If they fail, keep going until they pass or you
   are stuck.

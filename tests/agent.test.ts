@@ -50,6 +50,30 @@ describe("Agent loop", () => {
     expect(text).toContain("run_end");
   });
 
+  it("records a create_file call in the trace and writes the file", async () => {
+    const repo = writeTinyRepo(mkdtempSync(path.join(os.tmpdir(), "harness-test-")));
+    const contents = "export const created = true;\n";
+    const model = new ScriptedModel([
+      responseWithTool("create_file", { path: "src/created.ts", contents }, { callId: "mk" }),
+      responseWithTool("finish", { summary: "Added src/created.ts.", success: true }),
+    ]);
+    const trace = path.join(mkdtempSync(path.join(os.tmpdir(), "harness-test-")), "create.jsonl");
+    const box = new Sandbox(repo, { preferDocker: false });
+    const tracer = new Tracer(trace);
+    try {
+      const result = await new Agent(model, new Tools(box), tracer, { maxSteps: 5 }).run("add a file");
+      expect(result.finished).toBe(true);
+      expect(readFileSync(path.join(box.workdir, "src", "created.ts"), "utf8")).toBe(contents);
+    } finally {
+      await tracer.close();
+      box.close();
+    }
+    const text = readFileSync(trace, "utf8");
+    expect(text).toContain('"name":"create_file"');
+    expect(text).toContain('"event":"tool_result"');
+    expect(text).toContain("created src/created.ts");
+  });
+
   it("stops at the max-step limit when the model never finishes", async () => {
     const repo = writeTinyRepo(mkdtempSync(path.join(os.tmpdir(), "harness-test-")));
     const model = new ScriptedModel([
