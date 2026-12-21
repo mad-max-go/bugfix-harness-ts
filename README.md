@@ -164,6 +164,24 @@ symptom is a best-seller list that reorders between requests; the root cause is
 a comparator with no tie-break in `src/util/sort.ts`, three directories away
 from the file that builds the page. 6 of its 9 tests fail before the fix.
 
+The other four large cases are each a ~25-30k-character repo for a different
+kind of bug. In every one the root cause sits in a file the 12,000-character
+bare arm drops, and the issue describes only symptoms:
+
+- `lg2_midnight_windows` (usage metering): an event stamped exactly at local
+  midnight is counted in two days (and two months). One file: a time-window
+  check treats the end of the window as inside it.
+- `lg3_cache_key_leak` (multi-tenant API): a filtered screen, and a CSV
+  export, can be served from another company's cache entry. Two files: the
+  shared cache-key helper leaves the company out of filtered keys, and the
+  export builds its own key without the company.
+- `lg5_flag_merge` (settings overrides): overrides that switch something off
+  or clear it (`false`, `0`, `""`, `null`) are ignored. One file: the layered
+  settings merge skips every "falsy" override value.
+- `lg6_idempotency_double_charge` (payments): two identical payments in flight
+  at the same moment are both charged. One file: the payment service checks
+  "have I seen this key?" before the first one has been recorded.
+
 ### How the bare arm builds its context
 
 The bare model gets one prompt and one answer, so it cannot explore. To keep
